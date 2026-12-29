@@ -43,11 +43,20 @@ const List = @import("util/buf.zig").List;
 const api = @import("api.zig");
 const download_mod = @import("download.zig");
 const auth_mod = @import("auth.zig");
+const client_mod = @import("client.zig");
 const App = api.App;
 
 const eql = std.mem.eql;
 
 const Depth = enum { zero, one, infinity };
+
+// INCIDENT 2026-12-17：Depth:infinity 曾把整棵目录树物化到请求级 arena，
+// RSS 6.8MB → 181MB 后触发整机重启（512MB 无 swap + panic_on_oom=1）。
+// 现在 infinity 走流式（见 propfindStream），每层目录用独立、可释放的 arena，
+// 并受这两道硬预算约束 —— 防止病态树（超深链/超多条目）把 CPU/内存耗死。
+// 正常网盘目录远低于此；超限会截断并在 XML 里插入 507 标记 + 告警日志。
+const PROPFIND_MAX_DEPTH: usize = 32;
+const PROPFIND_MAX_ENTRIES: usize = 50_000;
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -182,6 +191,13 @@ fn propfind(app: *App, req: *http.Request, res: *http.Response) !void {
         return;
     };
 
+    // INCIDENT 2026-12-17：infinity 不再整树物化，改走流式响应。
+    // 关键点：stream.read 回调在 writeResponse 里执行，那时请求 arena 还活着
+    // （http.zig 的 defer arena.deinit 在 writeResponse 之后），所以 stream 状态
+    // 可以挂在 req.arena 上；而每层目录的 driver.list 结果用**独立的可释放
+    // arena**（app.alloc = GPA），emit 完即 deinit，内存不随树大小累积。
+    if (depth == .infinity) return propfindInfinity(app, req, res, vpath);
+
     var out = Buf.init(a);
     try out.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
     try out.append("<D:multistatus xmlns:D=\"DAV:\">\n");
@@ -218,6 +234,237 @@ fn propfind(app: *App, req: *http.Request, res: *http.Response) !void {
     try res.set("DAV", "1");
     try res.set("Content-Type", "text/xml; charset=utf-8");
     try res.write(out.slice());
+}
+
+// ---------------------------------------------------------------------------
+// Depth: infinity —— 流式 + 逐层 arena + 硬预算（INCIDENT 2026-12-17）
+//
+// 为什么不用 walkDir 递归：递归时每层的 driver.list 结果、davHref 分配、XML
+// 片段全部挂在同一个请求级 arena 上，只有请求结束才释放 —— 整棵树驻留内存，
+// 实测 6.8MB → 181MB → 整机重启。这里改成 pull 式 state machine：
+//
+//   * writeResponse 每拉一个 chunk 才调用 streamRead，客户端断开 → writeAll
+//     报错 → 不再拉 -> 遍历自然停止（不需要显式"取消"信号）。
+//   * 每层目录一个 ArenaAllocator(app.alloc=GPA)，emit 完该层就 deinit，
+//     内存峰值 ≈ 单个最大目录的清单，与树总大小无关。
+//   * 待遍历目录用显式队列（不是调用栈），配合深度/条目硬预算，病态树不会
+//     无限展开；超限插入 507 标记并告警，而不是静默截断。
+// ---------------------------------------------------------------------------
+
+const InfinityState = struct {
+    app: *App,
+    /// 请求级 arena：只放状态结构 + 待办队列的 vpath 拷贝 + 当前条目的
+    /// XML 暂存（单条 ~KB 级），体积极小且与树大小无关。
+    arena: std.mem.Allocator,
+    queue: List(Pending),
+    queue_head: usize = 0,
+    /// 当前层的独立 arena（app.alloc=GPA，可真正释放）；该层 emit 完即 deinit。
+    layer: ?Layer = null,
+    /// 还在排队的输出字节（XML 头 / 跨 chunk 的单条记录 / 结束标签）。
+    pend: Buf,
+    pend_off: usize = 0,
+    phase: Phase = .header,
+    entries: usize = 0,
+    depth_hit: usize = 0,
+    truncated: bool = false,
+    marker_sent: bool = false,
+
+    const Phase = enum { header, walk, tail, done };
+    const Pending = struct { vpath: []const u8, level: usize };
+    const Layer = struct {
+        arena: std.heap.ArenaAllocator,
+        objs: []model.Obj,
+        idx: usize = 0,
+        vpath: []const u8,
+        level: usize,
+    };
+};
+
+fn propfindInfinity(app: *App, req: *http.Request, res: *http.Response, vpath: []const u8) !void {
+    const a = req.arena;
+    const st = try a.create(InfinityState);
+    st.* = .{
+        .app = app,
+        .arena = a,
+        .queue = List(InfinityState.Pending).init(a),
+        .pend = Buf.init(a),
+    };
+
+    // 先探根是不是目录（对齐 Depth:1 的 404 语义）；文件则退化为单条记录。
+    var root_name: []const u8 = "";
+    if (!eql(u8, vpath, "/")) {
+        const r = app.resolve(vpath) orelse return webdavStatus(res, 404);
+        var ctx = driver.Ctx{ .alloc = a, .tag = r.mount.mount_path };
+        const f = r.mount.driver.details(&ctx, r.rel) catch return webdavStatus(res, 404);
+        if (!f.is_dir) {
+            // 单文件：infinity 与 zero 等价，普通缓冲路径即可（不涉及整树）。
+            var out = Buf.init(a);
+            try out.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n");
+            try writeObjEntry(a, &out, vpath, .{
+                .name = f.name, .size = f.size, .is_dir = f.is_dir,
+                .modified = f.modified, .created = f.created, .sign = f.sign,
+                .thumb = f.thumb, .hash_info = f.hash_info,
+            });
+            try out.append("</D:multistatus>\n");
+            res.setStatus(207);
+            try res.set("DAV", "1");
+            try res.set("Content-Type", "text/xml; charset=utf-8");
+            try res.write(out.slice());
+            return;
+        }
+        root_name = f.name;
+    }
+
+    // XML 头 + 根集合条目 + 各挂载的顶层条目 —— 都先在 header 阶段排队发出。
+    try st.pend.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    try st.pend.append("<D:multistatus xmlns:D=\"DAV:\">\n");
+    try writeColEntry(a, &st.pend, vpath, root_name);
+
+    if (eql(u8, vpath, "/")) {
+        const mounts = app.mountsSnapshot();
+        var has_root = false;
+        var has_other = false;
+        for (mounts) |m| {
+            if (eql(u8, m.mount_path, "/")) has_root = true else has_other = true;
+        }
+        if (has_root and !has_other) {
+            try st.queue.append(.{ .vpath = "/", .level = 1 });
+        } else {
+            for (mounts) |m| {
+                if (eql(u8, m.mount_path, "/")) continue;
+                const name = std.mem.trim(u8, m.mount_path, "/");
+                const cv = try std.fmt.allocPrint(a, "/{s}", .{name});
+                try writeObjEntry(a, &st.pend, cv, .{ .name = name, .is_dir = true });
+                try st.queue.append(.{ .vpath = cv, .level = 1 });
+            }
+        }
+    } else {
+        try st.queue.append(.{ .vpath = vpath, .level = 1 });
+    }
+
+    res.setStatus(207);
+    try res.set("DAV", "1");
+    try res.set("Content-Type", "text/xml; charset=utf-8");
+    res.stream = .{
+        .ctx = st,
+        .read = infinityRead,
+        .len = null, // 未知长度 -> chunked；首字节立即发出，无需等整树
+        .cleanup = infinityCleanup,
+    };
+}
+
+/// pull 式生成：填满 writeResponse 的 64KiB chunk 就返回；客户端断开时
+/// writeAll 抛错，循环终止，本函数不会再次被调用，遍历自然停止。
+fn infinityRead(ctx: *anyopaque, out: []u8) anyerror!usize {
+    const st: *InfinityState = @ptrCast(@alignCast(ctx));
+    var n: usize = 0;
+
+    while (n < out.len) {
+        // 1) 先把排队的字节吐出去（可能跨多次 read 调用）。
+        if (st.pend_off < st.pend.len) {
+            const take = @min(out.len - n, st.pend.len - st.pend_off);
+            @memcpy(out[n .. n + take], st.pend.data[st.pend_off .. st.pend_off + take]);
+            n += take;
+            st.pend_off += take;
+            continue;
+        }
+        // 缓冲已空，复用容量（不释放，避免 arena 上反复分配）。
+        st.pend.clearRetainingCapacity();
+        st.pend_off = 0;
+
+        switch (st.phase) {
+            .done => break,
+
+            .header => st.phase = .walk,
+
+            .tail => {
+                try st.pend.append("</D:multistatus>\n");
+                st.phase = .done;
+            },
+
+            .walk => {
+                // 超预算：插一条注释标记（合法 XML、客户端可忽略），再收尾。
+                if (st.entries >= PROPFIND_MAX_ENTRIES or (st.queue_head >= st.queue.len and st.layer == null)) {
+                    if (st.entries >= PROPFIND_MAX_ENTRIES) st.truncated = true;
+                    if (!st.marker_sent) {
+                        st.marker_sent = true;
+                        if (st.truncated) {
+                            try st.pend.append("<!-- webdav: PROPFIND infinity truncated by server budget; use Depth: 1 -->\n");
+                            log.warn("webdav: PROPFIND infinity truncated at {d} entries (max {d}) / depth {d} (max {d})", .{
+                                st.entries, PROPFIND_MAX_ENTRIES, st.depth_hit, PROPFIND_MAX_DEPTH,
+                            });
+                        }
+                    }
+                    st.phase = .tail;
+                    continue;
+                }
+
+                // 打开下一层目录：独立 arena，emit 完立即释放。
+                if (st.layer == null) {
+                    const item = st.queue.data[st.queue_head];
+                    st.queue_head += 1;
+                    if (item.level > PROPFIND_MAX_DEPTH) {
+                        st.truncated = true;
+                        continue;
+                    }
+                    st.depth_hit = @max(st.depth_hit, item.level);
+                    var arena = std.heap.ArenaAllocator.init(st.app.alloc);
+                    const r = st.app.resolve(item.vpath) orelse {
+                        arena.deinit();
+                        continue;
+                    };
+                    var dctx = driver.Ctx{ .alloc = arena.allocator(), .tag = r.mount.mount_path };
+                    const objs = r.mount.driver.list(&dctx, r.rel) catch {
+                        arena.deinit();
+                        continue;
+                    };
+                    st.layer = .{
+                        .arena = arena,
+                        .objs = objs,
+                        .vpath = try st.arena.dupe(u8, item.vpath),
+                        .level = item.level,
+                    };
+                    continue;
+                }
+
+                var layer = &st.layer.?;
+                if (layer.idx >= layer.objs.len) {
+                    layer.arena.deinit(); // 该层所有 list/href/date 分配一次性归还
+                    st.layer = null;
+                    continue;
+                }
+
+                const o = layer.objs[layer.idx];
+                layer.idx += 1;
+
+                // 每条记录的 href/httpDate/escape 挂在 layer.arena，随该层释放；
+                // 只有最终 XML 字节拷进 st.pend（请求 arena，单条 ~KB）。
+                const child_vpath = try urlmod.joinPath(layer.arena.allocator(), layer.vpath, o.name);
+                try writeObjEntry(layer.arena.allocator(), &st.pend, child_vpath, o);
+                st.entries += 1;
+
+                if (o.is_dir) {
+                    if (st.entries + st.queue.len - st.queue_head < PROPFIND_MAX_ENTRIES and
+                        layer.level < PROPFIND_MAX_DEPTH)
+                    {
+                        const vp = try st.arena.dupe(u8, child_vpath);
+                        try st.queue.append(.{ .vpath = vp, .level = layer.level + 1 });
+                    } else {
+                        st.truncated = true;
+                    }
+                }
+            },
+        }
+    }
+    return n;
+}
+
+fn infinityCleanup(ctx: *anyopaque) void {
+    const st: *InfinityState = @ptrCast(@alignCast(ctx));
+    if (st.layer) |*l| {
+        l.arena.deinit();
+        st.layer = null;
+    }
 }
 
 /// The virtual root shows one entry per mount, exactly like `/api/fs/list`
@@ -432,26 +679,41 @@ fn getOrHead(app: *App, req: *http.Request, res: *http.Response, is_head: bool) 
     }
 
     // ---- 远程：透明代理（Go `common.Proxy` 的 `maps.Copy` + C-D 分支）----
-    // AUDIT-2026-11-27 #4：共享代理池（api.App），不再每请求现开 Client；
-    // 响应体由 `zig.max_proxy_body_mb` 闸住（超出 → 507 而不是 OOM）。
-    const pclient = app.proxyClient();
-    // W01：把客户端的 Range **原样**透传给上游。
+    // 流式回源：只拿响应头就返回，正文由 `res.stream` 逐块从上游拉取。
+    // ⚠️ 以前这里用 `pclient.send`（整份响应先进内存再写 socket）：
+    //   1.2 GB 视频的 GET 在 512 MB 光猫上先把 256 MiB 上限的 Buf 翻倍
+    //   （arena 不释放旧块）→ OOM → `panic_on_oom=1` 整机重启；而且首字节
+    //   要等整份响应缓冲完，客户端表现为挂死 60 秒 0 字节。Range 透传也不
+    //   能幸免：上游忽略 Range 回 200 时同样全量缓冲。
     //
-    // ⚠ 这里刻意**不**做本端的 Range 解析/切片/416 合成：Go 的透明代理分支
-    //   （`common.Proxy` 的末尾）只做 `maps.Copy(w.Header(), res.Header)`，
-    //   客户端的 Range 经 `net.ProcessHeader` 原样发给上游，上游回什么就转发
-    //   什么 —— 上游不支持 Range 时上游回 200，Go 也回 200。
-    //   （本地/内存那条分支才走 `net.ServeHTTP`，那才是会自己切 Range、
-    //   会合成 416 的地方；两个分支的语义本来就不一样。）
-    //   早先这里"解析 Range → 只转发能解析的 → 上游忽略就自己切"，对
-    //   `size=0` 的云盘条目会把 Range 整个丢掉，且与上游的 200 语义相左。
+    // Range 语义与 `/p/`（download.zig::handleDownload）对齐：解析客户端
+    // Range；不可满足直接 416；有效区间归一化后透传上游。上游真回 206 时
+    // 原样透传；上游忽略 Range 回 200 时由本端跳过 + 截断，流式切出窗口。
+    const range_result: download_mod.ParsedRange = if (req.header("Range")) |rh|
+        download_mod.parseRange(rh, total)
+    else
+        .ignore;
+    if (range_result == .unsatisfiable) {
+        res.setStatus(416);
+        try res.set("Accept-Ranges", "bytes");
+        try res.set("Content-Range", try std.fmt.allocPrint(a, "bytes */{d}", .{total}));
+        return;
+    }
+    const range: ?download_mod.RangeBounds = switch (range_result) {
+        .valid => |rg| rg,
+        else => null,
+    };
+
+    const pclient = app.proxyClient();
     var hdrs = List(model.Header).init(a);
     for (lk.header) |h| try hdrs.append(h);
-    if (req.header("Range")) |rh| {
-        try hdrs.append(.{ .name = "Range", .value = rh });
+    if (range) |rg| {
+        // 与 `/p/` 一致发归一化区间；原来是原样透传，但对本端切片而言
+        // bytes=start-end 更可控（suffix range 已由 parseRange 换算）。
+        try hdrs.append(.{ .name = "Range", .value = try std.fmt.allocPrint(a, "bytes={d}-{d}", .{ rg.start, rg.end }) });
     }
 
-    const up = pclient.send(a, .{
+    const up = pclient.openStream(a, .{
         // Go `net.RequestHttp(ctx, r.Method, ...)`：方法照抄（HEAD 就是 HEAD），
         // 拿到响应后 `if r.Method == HEAD { return nil }` 不发正文。
         .method = req.method,
@@ -462,23 +724,39 @@ fn getOrHead(app: *App, req: *http.Request, res: *http.Response, is_head: bool) 
         // 共享池不记 cookie：Cookie 已由驱动放进 lk.header（Go 同款无 Jar）。
         .use_cookies = false,
     }) catch |e| {
-        if (e == error.ResponseTooLarge) {
-            log.warn("webdav: proxy {s}: body over zig.max_proxy_body_mb", .{lk.url});
-            return webdavStatus(res, 507);
-        }
         log.warn("webdav: proxy {s}: {s}", .{ lk.url, @errorName(e) });
         return webdavStatus(res, 500);
     };
-    if (up.status >= 400) {
+    if (up.status >= 300) {
         // Go：RequestHttp 对 4xx/5xx 返回 error（HttpStatusCodeError），
         // handleGetHeadPost 把它展开成真实状态码 → 客户端看到的就是上游的
         // 403/404，正文是状态码文本。以前这里统一压成 502，夸克 cookie 过期
         // 时用户在 WebDAV 里只看到「Bad Gateway」，排查方向被完全误导。
-        return webdavStatus(res, up.status);
+        const st = up.status;
+        up.close();
+        return webdavStatus(res, st);
     }
-    if (up.status >= 300) return webdavStatus(res, up.status);
 
     res.setStatus(up.status);
+    // 上游忽略 Range 回 200 全量时由本端切片；上游真回 206 时 slice=null，
+    // 上游自己的 Content-Range 随头原样透传。
+    const Slice = struct { start: u64, len: u64 };
+    var slice: ?Slice = null;
+    if (up.status == 200) {
+        if (range) |rg| {
+            const end_ex = @min(rg.end + 1, total);
+            slice = .{ .start = rg.start, .len = end_ex - rg.start };
+        }
+    }
+    // HEAD 透传上游声明的大小（对应 Go `maps.Copy` 后 net/http 抑制正文但保留
+    // 头里的 Content-Length）。切片时改为声明窗口大小，与 GET 的 206 一致。
+    // 下面循环一律跳过 Content-Length 由响应层统一输出，若不在这里补回，
+    // 客户端只会看到 0。
+    if (is_head) {
+        if (slice) |s| {
+            try res.set("Content-Length", try std.fmt.allocPrint(a, "{d}", .{s.len}));
+        } else if (up.header("Content-Length")) |cl| try res.set("Content-Length", cl);
+    }
     for (up.headers) |h| {
         // 跳过逐跳头 + 交给响应层计算的 Content-Length；Set-Cookie 对齐
         // Go `RequestHttp` 的 `res.Header.Del("set-cookie")`（上游 CDN 的
@@ -495,7 +773,66 @@ fn getOrHead(app: *App, req: *http.Request, res: *http.Response, is_head: bool) 
     //   "上游说什么就是什么"，上游带了就透传过来（koofr 等 WebDAV 上游会
     //   带），上游没带就不带 —— 与 Go 的 `maps.Copy` 一致。
     try res.set("Content-Disposition", try download_mod.contentDisposition(a, f.name));
-    try res.write(up.body);
+    if (slice) |s| {
+        res.setStatus(206);
+        try res.set("Content-Range", try std.fmt.allocPrint(a, "bytes {d}-{d}/{d}", .{ s.start, s.start + s.len - 1, total }));
+    }
+
+    if (is_head) {
+        up.close();
+        return;
+    }
+
+    // 下游 chunked（len = null）：上游给什么就边收边转，内存恒定 ~16 KiB。
+    const pctx = try a.create(ProxyStream);
+    pctx.* = .{ .up = up };
+    if (slice) |s| {
+        pctx.skip = s.start;
+        pctx.remaining = s.len;
+    }
+    res.stream = .{ .ctx = pctx, .read = proxyStreamRead, .len = null, .cleanup = proxyStreamCleanup };
+}
+
+/// 上游流式响应 → 本端 `res.stream`；可选跳过/截断一段（上游忽略 Range 时
+/// 由本端切出请求窗口，语义与 `/p/` 的 ProxyStream 一致），内存恒定。
+const ProxyStream = struct {
+    up: *client_mod.Stream,
+    skip: u64 = 0,
+    remaining: ?u64 = null,
+};
+
+fn proxyStreamRead(ctx: *anyopaque, out: []u8) anyerror!usize {
+    const ps: *ProxyStream = @ptrCast(@alignCast(ctx));
+    while (ps.skip > 0) {
+        var scratch: [16 * 1024]u8 = undefined;
+        const want: usize = @intCast(@min(ps.skip, scratch.len));
+        const n = try ps.up.read(scratch[0..want]);
+        if (n == 0) {
+            ps.up.close();
+            return 0;
+        }
+        ps.skip -= n;
+    }
+    var want = out.len;
+    if (ps.remaining) |*rem| {
+        if (rem.* == 0) {
+            ps.up.close();
+            return 0;
+        }
+        want = @min(want, @as(usize, @intCast(rem.*)));
+    }
+    const n = try ps.up.read(out[0..want]);
+    if (n == 0) {
+        ps.up.close();
+        return 0;
+    }
+    if (ps.remaining) |*rem| rem.* -= n;
+    return n;
+}
+
+fn proxyStreamCleanup(ctx: *anyopaque) void {
+    const ps: *ProxyStream = @ptrCast(@alignCast(ctx));
+    ps.up.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -706,38 +1043,184 @@ fn copy(app: *App, req: *http.Request, res: *http.Response) !void {
         try res.write("Not Implemented");
         return;
     }
-    // AUDIT-2026-11-27 #5：COPY 是「整份下载进内存再上传」，单文件大小超
-    // `zig.max_proxy_body_mb` 直接 507（RFC 4918 Insufficient Storage）——
-    // 别把 2 GiB 的视频拷进 512 MB 的光猫。比 fetchBytes 更早判，本地
-    // local_path 与远程链接一视同仁（两者都是整份进内存）。
-    if (app.proxy_cap_bytes > 0 and f.size > 0 and @as(u64, @intCast(f.size)) > app.proxy_cap_bytes) {
-        log.warn("webdav: copy {s}: {d} bytes over zig.max_proxy_body_mb", .{ cm.src, f.size });
-        res.setStatus(507);
-        try res.set("Content-Type", "text/plain; charset=utf-8");
-        try res.write("Insufficient Storage: file exceeds zig.max_proxy_body_mb; copy in smaller pieces or raise the setting");
-        return;
-    }
     const lk = sr.mount.driver.link(&sctx, sr.rel, .{
         .redirect = false,
         .headers = req.headers,
     }) catch {
         return webdavStatus(res, 500);
     };
-    const data = fetchBytes(app, a, lk) catch |e| {
-        log.warn("webdav: copy fetch {s}: {s}", .{ cm.src, @errorName(e) });
-        return webdavStatus(res, 500);
-    };
+    // 本地文件源走 FileSource（按偏移读盘，不占内存），不受 proxy 闸限制吗？
+    // 闸保留在本地分支上以兼容既有契约（AUDIT #5：显式设了上限时先 507）。
+    // 远程源不再走"整份下载进内存"：小文件（<=8 MiB）仍可整份缓冲以支持
+    // 乱序/并发读取的驱动；大文件改为流式 Source（顺序读，内存恒定）。
+    if (lk.local_path != null and app.proxy_cap_bytes > 0 and f.size > 0 and
+        @as(u64, @intCast(f.size)) > app.proxy_cap_bytes)
+    {
+        log.warn("webdav: copy {s}: {d} bytes over zig.max_proxy_body_mb", .{ cm.src, f.size });
+        res.setStatus(507);
+        try res.set("Content-Type", "text/plain; charset=utf-8");
+        try res.write("Insufficient Storage: file exceeds zig.max_proxy_body_mb; copy in smaller pieces or raise the setting");
+        return;
+    }
+
     // 跨存储是允许的（本实现是"下载 + 上传"，不依赖驱动的 move/rename，
     // 这一点反而比只支持同存储的 MOVE 更接近上游）。
     var dctx = driver.Ctx{ .alloc = a, .tag = dr.mount.mount_path };
-    const src_mem = memSource(&data);
-    dr.mount.driver.put(&dctx, dr.rel, src_mem) catch {
-        log.warn("webdav: copy put {s}: failed", .{cm.dst});
-        return webdavStatus(res, 500);
-    };
+
+    if (lk.local_path) |lp| {
+        const file = std.Io.Dir.cwd().openFile(rt.io(), lp, .{}) catch {
+            log.warn("webdav: copy open {s}: failed", .{lp});
+            return webdavStatus(res, 500);
+        };
+        defer file.close(rt.io());
+        const fs = try a.create(FileSource);
+        fs.* = .{ .file = file, .len = @intCast(@max(lk.local_size, 0)) };
+        dr.mount.driver.put(&dctx, dr.rel, fs.source()) catch |e| {
+            log.warn("webdav: copy put {s}: {s}", .{ cm.dst, @errorName(e) });
+            return webdavStatus(res, 500);
+        };
+        res.setStatus(201);
+        return;
+    }
+    if (lk.text) |txt| {
+        const ss = try a.create(ConstSliceSource);
+        ss.* = .{ .data = txt };
+        dr.mount.driver.put(&dctx, dr.rel, ss.source()) catch |e| {
+            log.warn("webdav: copy put {s}: {s}", .{ cm.dst, @errorName(e) });
+            return webdavStatus(res, 500);
+        };
+        res.setStatus(201);
+        return;
+    }
+
+    const size_u64: u64 = if (f.size > 0) @intCast(f.size) else 0;
+    if (size_u64 <= COPY_STREAM_THRESHOLD) {
+        // 小文件整份缓冲：兼容按任意偏移并行读 source 的驱动。
+        const data = fetchBytes(app, a, lk) catch |e| {
+            log.warn("webdav: copy fetch {s}: {s}", .{ cm.src, @errorName(e) });
+            return webdavStatus(res, 500);
+        };
+        const src_mem = memSource(&data);
+        dr.mount.driver.put(&dctx, dr.rel, src_mem) catch |e| {
+            log.warn("webdav: copy put {s}: {s}", .{ cm.dst, @errorName(e) });
+            return webdavStatus(res, 500);
+        };
+    } else {
+        // 大文件：上游 GET 流式 → 顺序 Source，交给驱动的 put 流式上传。
+        // 只支持顺序读的 Source（偏移回退返回 NotSeekable）；189pc 的
+        // streamUpload 正是按片顺序读，1.2 GiB/4.3 GiB 不再需要整份进内存。
+        const pclient = app.proxyClient();
+        const up = pclient.openStream(a, .{
+            .method = "GET",
+            .url = lk.url,
+            .headers = lk.header,
+            .follow_redirects = true,
+            .use_cookies = false,
+        }) catch |e| {
+            log.warn("webdav: copy upstream {s}: {s}", .{ lk.url, @errorName(e) });
+            return webdavStatus(res, 500);
+        };
+        defer up.close();
+        if (up.status != 200 and up.status != 206) {
+            log.warn("webdav: copy upstream {s}: status {d}", .{ lk.url, up.status });
+            return webdavStatus(res, 500);
+        }
+        const hs = try a.create(HttpSource);
+        hs.* = .{ .stream = up, .len = size_u64 };
+        dr.mount.driver.put(&dctx, dr.rel, hs.source()) catch |e| {
+            log.warn("webdav: copy put {s}: {s}", .{ cm.dst, @errorName(e) });
+            return webdavStatus(res, 500);
+        };
+    }
     // Go copyFiles 结尾：`return http.StatusCreated` —— 恒 201。
     res.setStatus(201);
 }
+
+/// 远程源 COPY 超过此大小就走流式 Source；小于它整份缓冲，兼容并发/乱序
+/// 读 source 的驱动。8 MiB 在 512 MiB 设备上峰值可控（~12 MiB）。
+const COPY_STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
+
+/// 本地文件 Source：位置读，随机访问安全，不占整份内存。
+const FileSource = struct {
+    file: std.Io.File,
+    len: u64,
+
+    fn size(ptr: *anyopaque) i64 {
+        const s: *FileSource = @ptrCast(@alignCast(ptr));
+        return @intCast(s.len);
+    }
+    fn readAt(ptr: *anyopaque, offset: u64, buf: []u8) anyerror!usize {
+        const s: *FileSource = @ptrCast(@alignCast(ptr));
+        if (offset >= s.len) return 0;
+        const n: usize = @intCast(@min(@as(u64, buf.len), s.len - offset));
+        if (n == 0) return 0;
+        return std.Io.File.readPositionalAll(s.file, rt.io(), buf[0..n], offset) catch |e| return e;
+    }
+    const vtable = model.Source.VTable{ .size = size, .readAt = readAt };
+    fn source(self: *FileSource) model.Source {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+};
+
+/// 内存常量切片 Source（Strm 的 .strm 文本链接）。
+const ConstSliceSource = struct {
+    data: []const u8,
+
+    fn size(ptr: *anyopaque) i64 {
+        const s: *ConstSliceSource = @ptrCast(@alignCast(ptr));
+        return @intCast(s.data.len);
+    }
+    fn readAt(ptr: *anyopaque, offset: u64, buf: []u8) anyerror!usize {
+        const s: *ConstSliceSource = @ptrCast(@alignCast(ptr));
+        if (offset >= s.data.len) return 0;
+        const n: usize = @intCast(@min(@as(u64, buf.len), s.data.len - offset));
+        if (n == 0) return 0;
+        @memcpy(buf[0..n], s.data[@intCast(offset)..][0..n]);
+        return n;
+    }
+    const vtable = model.Source.VTable{ .size = size, .readAt = readAt };
+    fn source(self: *ConstSliceSource) model.Source {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+};
+
+/// 上游 HTTP 流 → 顺序 `model.Source`。支持向前跳过（驱动按顺序读），
+/// 回退返回 `NotSeekable`；用互斥锁保证并发 worker 不会同时动 stream。
+const HttpSource = struct {
+    stream: *client_mod.Stream,
+    len: u64,
+    pos: u64 = 0,
+    mu: std.Io.Mutex = .init,
+
+    fn size(ptr: *anyopaque) i64 {
+        const s: *HttpSource = @ptrCast(@alignCast(ptr));
+        return @intCast(s.len);
+    }
+    fn readAt(ptr: *anyopaque, offset: u64, buf: []u8) anyerror!usize {
+        const s: *HttpSource = @ptrCast(@alignCast(ptr));
+        const io = rt.io();
+        s.mu.lockUncancelable(io);
+        defer s.mu.unlock(io);
+        if (offset < s.pos) return error.NotSeekable;
+        while (s.pos < offset) {
+            var scratch: [16 * 1024]u8 = undefined;
+            const want: usize = @intCast(@min(offset - s.pos, scratch.len));
+            const n = try s.stream.read(scratch[0..want]);
+            if (n == 0) return 0;
+            s.pos += n;
+        }
+        if (offset >= s.len) return 0;
+        const limit: usize = @intCast(@min(@as(u64, buf.len), s.len - offset));
+        if (limit == 0) return 0;
+        const n = try s.stream.read(buf[0..limit]);
+        s.pos += n;
+        return n;
+    }
+    const vtable = model.Source.VTable{ .size = size, .readAt = readAt };
+    fn source(self: *HttpSource) model.Source {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+};
 
 /// Read a link's bytes into memory. Used by COPY (and would be by a future
 /// ranged GET). Local files are read straight off disk; remote links are
@@ -997,8 +1480,8 @@ test "webdav: PROPFIND requires auth and lists a mounted directory" {
 
     // With Basic auth + Depth 1 -> 207 multistatus containing both children.
     //
-    // ⚠ 必须显式带 Depth：不带时按上游语义是 infinity，而 Stub 的 list 对
-    // 任何路径都返回同样的两个孩子 —— 递归永不终止。
+    // 必须显式带 Depth:1 才走本测试断言的缓冲路径；不带 Depth 按上游语义是
+    // infinity，现在走流式 + 深度预算（见上面的 infinity 回归测试）。
     var req2 = http.Request{ .arena = a, .method = "PROPFIND", .path = "/dav/v", .target = "/dav/v" };
     var hs = [_]model.Header{
         .{ .name = "Authorization", .value = "Basic YWRtaW46cGFzcw==" },
@@ -1016,6 +1499,75 @@ test "webdav: PROPFIND requires auth and lists a mounted directory" {
     // 集合的 href 必须以 "/" 结尾（Go handlePropfind:778-781）
     try testing.expect(std.mem.indexOf(u8, body, "<D:href>/dav/v/sub/</D:href>") != null);
     try testing.expect(std.mem.indexOf(u8, body, "<D:href>/dav/v/a.txt</D:href>") != null);
+}
+
+test "webdav: infinity is streamed (not materialised) and respects depth budget" {
+    // INCIDENT 2026-12-17 回归：infinity 必须走 res.stream（chunked），且
+    // 不能把整棵树物化到请求 arena。Stub 的 list 对任意路径都返回同样的
+    // 两个孩子（其中一个还是目录）—— 旧实现会无限递归直到 OOM；新实现
+    // 靠 PROPFIND_MAX_DEPTH 截断，并在 XML 里留标记。
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try mkApp(a);
+    var hs = [_]model.Header{
+        .{ .name = "Authorization", .value = "Basic YWRtaW46cGFzcw==" },
+        .{ .name = "Depth", .value = "infinity" },
+    };
+    var req = http.Request{ .arena = a, .method = "PROPFIND", .path = "/dav/v", .target = "/dav/v", .headers = &hs };
+    var res = http.Response.init(a);
+    try handle(&app, &req, &res);
+
+    try testing.expectEqual(@as(u16, 207), res.status);
+    // 关键断言：走的是 stream，不是一次性塞满 res.buf。
+    try testing.expect(res.stream != null);
+    try testing.expect(res.stream.?.len == null); // chunked
+    try testing.expectEqual(@as(usize, 0), res.buf.len);
+
+    // 逐 chunk 拉完整个流，验证 XML 良构、有深度截断标记、且终止。
+    var all = Buf.init(a);
+    var chunk: [64]u8 = undefined;
+    var pulls: usize = 0;
+    while (true) {
+        const got = try res.stream.?.read(res.stream.?.ctx, &chunk);
+        if (got == 0) break;
+        try all.append(chunk[0..got]);
+        pulls += 1;
+        try testing.expect(pulls < 5000); // 必须有界终止，不能无限拉
+    }
+    res.stream.?.cleanup.?(res.stream.?.ctx);
+
+    const body = all.slice();
+    try testing.expect(std.mem.indexOf(u8, body, "<?xml") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "<D:multistatus") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "a.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "</D:multistatus>") != null);
+    // 达到深度上限 -> 截断标记必须出现（否则是静默截断）。
+    try testing.expect(std.mem.indexOf(u8, body, "truncated by server budget") != null);
+}
+
+test "webdav: Depth:1 stays buffered and never recurses" {
+    // 防护只作用于 infinity；Depth:1 保持原语义（一层、非流式），
+    // 这样既有客户端/测试不受影响。
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try mkApp(a);
+    var hs = [_]model.Header{
+        .{ .name = "Authorization", .value = "Basic YWRtaW46cGFzcw==" },
+        .{ .name = "Depth", .value = "1" },
+    };
+    var req = http.Request{ .arena = a, .method = "PROPFIND", .path = "/dav/v", .target = "/dav/v", .headers = &hs };
+    var res = http.Response.init(a);
+    try handle(&app, &req, &res);
+    try testing.expectEqual(@as(u16, 207), res.status);
+    try testing.expect(res.stream == null); // 缓冲路径
+    try testing.expect(res.buf.len > 0);
+    const body = res.buf.slice();
+    try testing.expect(std.mem.indexOf(u8, body, "a.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "truncated") == null);
 }
 
 test "webdav: OPTIONS advertises DAV 1,2 + MS-Author-Via without auth" {

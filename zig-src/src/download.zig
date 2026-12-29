@@ -25,6 +25,7 @@ const auth_mod = @import("auth.zig");
 const mounts_mod = @import("mounts.zig");
 
 const api = @import("api.zig");
+const client_mod = @import("client.zig");
 const App = api.App;
 const Header = api.Header;
 const checkAuth = api.checkAuth;
@@ -571,10 +572,10 @@ pub fn handleDownload(app: *App, req: *http.Request, res: *http.Response, force_
         return;
     }
 
-    // Remote with proxy: forward Range to upstream. When the provider honours
-    // Range, only that window is buffered by the current std.http client. If it
-    // ignores Range (or the caller omits it), the client still buffers the full
-    // upstream response; a streaming response reader remains a known follow-up.
+    // Remote with proxy: stream the upstream response straight to the client.
+    // 以前 `pclient.send` 会把整份响应缓冲进内存（256 MiB 上限在 512 MB
+    // 光猫上 Buf 翻倍 + arena 旧块不释放 ⇒ 先 OOM 再重启）；Range 即使透传
+    // 过去，上游忽略 Range 回 200 时也照样全量缓冲。现在恒定 ~16 KiB。
     var hdrs = List(Header).init(a);
     for (lk.header) |h| try hdrs.append(h);
     if (range) |rg| {
@@ -582,10 +583,9 @@ pub fn handleDownload(app: *App, req: *http.Request, res: *http.Response, force_
     }
     // AUDIT-2026-11-27 #4：共享代理池。不再每请求现开 Client —— 那会把
     // 连接池、TLS 会话、系统 CA 三样按请求清零，还把 `zig.ca_bundle` /
-    // `zig.http_timeout` 整个绕过。响应体由池上挂的 `zig.max_proxy_body_mb`
-    // 闸住：上游忽略 Range 回 200 时从「全量缓冲把设备吃死」变成明确的 507。
+    // `zig.http_timeout` 整个绕过。
     const pclient = app.proxyClient();
-    const up = pclient.send(a, .{
+    const up = pclient.openStream(a, .{
         .method = "GET",
         .url = lk.url,
         .headers = hdrs.slice(),
@@ -598,24 +598,19 @@ pub fn handleDownload(app: *App, req: *http.Request, res: *http.Response, force_
         // Go 的 common.Proxy 也是无 Jar 客户端（net/http 默认 Jar 为 nil）。
         .use_cookies = false,
     }) catch |e| {
-        if (e == error.ResponseTooLarge) {
-            log.warn("api: proxy fetch {s}: body over zig.max_proxy_body_mb", .{lk.url});
-            try res.jsonError(507, "upstream response exceeds zig.max_proxy_body_mb — raise the setting or stream via a Range request");
-            res.status = 507; // jsonError 恒写 200（对齐 Go 信封），这里要真实状态码
-            return;
-        }
         log.warn("api: proxy fetch {s} failed: {s}", .{ lk.url, @errorName(e) });
         return res.jsonError(502, "upstream fetch failed");
     };
-    // 上游非 2xx：**原样透传**状态码与响应头 + 响应体。
-    //
-    // Go `common.Proxy`（server/common/proxy.go）就是这么做的：
-    // `maps.Copy(w.Header(), res.Header)` + `w.WriteHeader(res.StatusCode)`。
-    // 以前这里统一改写成 502「upstream returned an error」—— 夸克 cookie
-    // 过期时用户看到的是一个无指向的 502，而 CDN 明明回的是
-    // 403 `RequestDeniedByCallback: require login [auth expired]` 这种
-    // 自解释错误，排查方向被完全误导（2026-10-16 真机排查实录）。
+
     if (up.status != 200 and up.status != 206) {
+        // 上游非 2xx：**原样透传**状态码与响应头 + 响应体（流式）。
+        //
+        // Go `common.Proxy`（server/common/proxy.go）就是这么做的：
+        // `maps.Copy(w.Header(), res.Header)` + `w.WriteHeader(res.StatusCode)`。
+        // 以前这里统一改写成 502「upstream returned an error」—— 夸克 cookie
+        // 过期时用户看到的是一个无指向的 502，而 CDN 明明回的是
+        // 403 `RequestDeniedByCallback: require login [auth expired]` 这种
+        // 自解释错误，排查方向被完全误导（2026-10-16 真机排查实录）。
         res.setStatus(up.status);
         for (up.headers) |h| {
             // 跳过头 + 我们会自己写 body：Content-Length 交给响应层，
@@ -632,7 +627,9 @@ pub fn handleDownload(app: *App, req: *http.Request, res: *http.Response, force_
         // 与 Go 透明代理分支一致：C-D 在 `maps.Copy` 之后设置（覆盖上游可能
         // 带的同名头）—— 上游即便报错，下载语义也保持 attachment。
         try res.set("Content-Disposition", try contentDisposition(a, f.name));
-        try res.write(up.body);
+        const pctx = try a.create(ProxyStream);
+        pctx.* = .{ .up = up };
+        res.stream = .{ .ctx = pctx, .read = proxyStreamRead, .len = null, .cleanup = proxyStreamCleanup };
         return;
     }
 
@@ -650,23 +647,63 @@ pub fn handleDownload(app: *App, req: *http.Request, res: *http.Response, force_
         res.set(h.name, h.value) catch continue;
     }
     try res.set("Content-Disposition", try contentDisposition(a, f.name));
-    if (up.status == 206) {
-        // Content-Range 已在上面随上游头透传；body 即 range 段。
-        try res.write(up.body);
-    } else if (range) |rg| {
-        // Upstream ignored the Range and sent the whole file: slice to the window.
-        if (rg.start >= up.body.len) {
-            res.setStatus(416);
-            try res.set("Content-Range", try std.fmt.allocPrint(a, "bytes */{d}", .{total}));
-            return;
+
+    const pctx = try a.create(ProxyStream);
+    pctx.* = .{ .up = up };
+    if (up.status == 200) {
+        if (range) |rg| {
+            // Upstream ignored the Range and sent the whole file: slice to the
+            // window while streaming (skip + cap), never buffering.
+            const end_ex = @min(rg.end + 1, total);
+            res.setStatus(206);
+            try res.set("Content-Range", try std.fmt.allocPrint(a, "bytes {d}-{d}/{d}", .{ rg.start, end_ex - 1, total }));
+            pctx.skip = rg.start;
+            pctx.remaining = end_ex - rg.start;
         }
-        const end_ex = @min(rg.end + 1, up.body.len);
-        res.setStatus(206);
-        try res.set("Content-Range", try std.fmt.allocPrint(a, "bytes {d}-{d}/{d}", .{ rg.start, end_ex - 1, total }));
-        try res.write(up.body[rg.start..end_ex]);
-    } else {
-        try res.write(up.body);
     }
+    res.stream = .{ .ctx = pctx, .read = proxyStreamRead, .len = null, .cleanup = proxyStreamCleanup };
+}
+
+/// 上游流式响应 → 本端 `res.stream`；可选跳过/截断一段（上游忽略 Range 时
+/// 由本端切出请求窗口），内存恒定。
+const ProxyStream = struct {
+    up: *client_mod.Stream,
+    skip: u64 = 0,
+    remaining: ?u64 = null,
+};
+
+fn proxyStreamRead(ctx: *anyopaque, out: []u8) anyerror!usize {
+    const ps: *ProxyStream = @ptrCast(@alignCast(ctx));
+    while (ps.skip > 0) {
+        var scratch: [16 * 1024]u8 = undefined;
+        const want: usize = @intCast(@min(ps.skip, scratch.len));
+        const n = try ps.up.read(scratch[0..want]);
+        if (n == 0) {
+            ps.up.close();
+            return 0;
+        }
+        ps.skip -= n;
+    }
+    var want = out.len;
+    if (ps.remaining) |*rem| {
+        if (rem.* == 0) {
+            ps.up.close();
+            return 0;
+        }
+        want = @min(want, @as(usize, @intCast(rem.*)));
+    }
+    const n = try ps.up.read(out[0..want]);
+    if (n == 0) {
+        ps.up.close();
+        return 0;
+    }
+    if (ps.remaining) |*rem| rem.* -= n;
+    return n;
+}
+
+fn proxyStreamCleanup(ctx: *anyopaque) void {
+    const ps: *ProxyStream = @ptrCast(@alignCast(ctx));
+    ps.up.close();
 }
 
 // ---------------------------------------------------------------------------

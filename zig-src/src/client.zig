@@ -295,6 +295,67 @@ pub const Client = struct {
         }
     }
 
+    /// 流式打开一个请求：只读到响应头就返回，正文由 `Stream.read` 按需拉取。
+    /// 下载代理 / 大文件 COPY 走这里 —— 绝不把上游响应体整体物化进内存。
+    pub fn openStream(self: *Client, arena: std.mem.Allocator, req: Request) !*Stream {
+        if (self.unsupported) |name| {
+            log.err("client: refusing request: unsupported option `{s}` is configured", .{name});
+            return error.UnsupportedOption;
+        }
+        if (isCloudMetadataLiteral(hostOf(req.url))) return ssrfBlocked(req.url);
+        var current_url = req.url;
+        var method = req.method;
+        var hops: u8 = 0;
+        var retried_fresh = false;
+        while (true) {
+            const s = openStreamOnce(self, arena, method, current_url, req) catch |e| {
+                if (e == error.HttpConnectionClosing and !retried_fresh) {
+                    retried_fresh = true;
+                    log.debug("client: pooled connection was closed by the peer; retrying stream on a fresh connection", .{});
+                    self.dropPooledConnections();
+                    continue;
+                }
+                if (self.opts.timeout_s > 0 and
+                    (e == error.ReadFailed or e == error.WriteFailed or e == error.Timeout))
+                {
+                    log.warn("client: stream {s} {s} failed after at most {d}s: {s} " ++
+                        "(upstream did not respond; raise Options.timeout_s if this is a slow call)", .{
+                        method, current_url, self.opts.timeout_s, @errorName(e),
+                    });
+                }
+                return e;
+            };
+            if (!req.follow_redirects) return s;
+            switch (s.status) {
+                301, 302, 303, 307, 308 => {
+                    if (hops >= req.max_redirects) {
+                        s.close();
+                        return error.TooManyRedirects;
+                    }
+                    const loc = s.header("Location") orelse return s;
+                    const next_url = try absolutize(arena, current_url, loc);
+                    if (isCloudMetadataLiteral(hostOf(next_url))) {
+                        s.close();
+                        return ssrfBlocked(next_url);
+                    }
+                    if (s.status == 303 or
+                        (method.len == 4 and std.mem.eql(u8, method, "POST") and
+                            s.status != 307 and s.status != 308))
+                    {
+                        method = "GET";
+                    }
+                    // 重定向响应正文通常很小，但连接直接作废而不是排空（避免
+                    // 异常大的 3xx 正文把下载线程卡住）。
+                    s.close();
+                    hops += 1;
+                    current_url = next_url;
+                    continue;
+                },
+                else => return s,
+            }
+        }
+    }
+
     /// 统一的「组头」逻辑，`sendOnce`（std 路径）与 `sendRawOnce`（自写路径）
     /// 共用同一份 —— 两条路径的默认头必须完全一致，否则 T4 那种「换条路径就
     /// 变行为」的问题会再次出现，而且极难发现。
@@ -619,11 +680,13 @@ pub const Client = struct {
         // ⚠️ `connectTcpOptions` 会把连接登记进连接池的 used 表，所以**不能**
         // 另外再 `conn.destroy()` —— 那样池里会留下悬空指针，下一个请求复用到
         // 就直接段错误（本机复现过：第二个 URL 崩）。我们发 `Connection: close`，
-        // 这条连接不可能被复用，所以正解是结束时把整个池子清掉。
-        // 这里不重新加锁 —— 本函数全程已持有 `self.lock`。
+        // 这条连接不可能被复用：结束（含错误路径）时只 release 这一条并标记
+        // closing=true 让 std 销毁它。
+        // 以前这里清空整个池（`connection_pool.deinit`）—— 并发流式响应正在
+        // 读的连接也在 used 表里，会一起被拆掉；只释放自己的连接才是安全的。
         defer {
-            self.inner.connection_pool.deinit(io);
-            self.inner.connection_pool = .{};
+            conn.closing = true;
+            self.inner.connection_pool.release(conn, io);
         }
 
         // N01：自写路径同样要挂超时，否则「上游不响应」在这里也是永久阻塞。
@@ -715,8 +778,11 @@ pub const Client = struct {
         const io = rt.io();
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
-        self.inner.connection_pool.deinit(io);
-        self.inner.connection_pool = .{};
+        // 只清空闲连接。`connection_pool.deinit` 会把 `used` 里的活动连接
+        // 也一并拆掉 —— 流式下载期间另一个线程触发重试就会踩坏正在读的连接。
+        const cap = self.inner.connection_pool.free_size;
+        self.inner.connection_pool.resize(io, 0) catch {};
+        self.inner.connection_pool.resize(io, cap) catch {};
     }
 
     /// 按需加载系统根证书。语义与 `std.http.Client.request()` 里那段
@@ -739,6 +805,156 @@ pub const Client = struct {
         std.mem.swap(std.crypto.Certificate.Bundle, &self.inner.ca_bundle, &bundle);
     }
 };
+
+/// 一次流式 HTTP 响应。只持有到响应头；正文用 `read` 逐块拉取。
+///
+/// 生命周期：`openStream` 返回的指针由请求 arena 托管；必须调用 `close()`。
+/// `close()` 在正文未读完时直接作废底层连接（不排空），否则 1.2 GB 的响应
+/// 在客户端断开后会被 std 的 `deinit` 一直 drain 到超时/整份读完。
+pub const Stream = struct {
+    client: *Client,
+    request: std.http.Client.Request,
+    reader: ?*std.Io.Reader = null,
+    transfer_buf: [16 * 1024]u8 = undefined,
+    status: u16,
+    headers: []Header,
+    finished: bool = false,
+    failed: bool = false,
+    closed: bool = false,
+
+    pub fn header(self: *const Stream, name: []const u8) ?[]const u8 {
+        for (self.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        }
+        return null;
+    }
+
+    pub fn read(self: *Stream, out: []u8) !usize {
+        if (self.finished or self.closed or out.len == 0) return 0;
+        const r = self.reader orelse {
+            self.finished = true;
+            return 0;
+        };
+        // 单次最多 16 KiB：readSliceShort 会试图填满参数缓冲区，给太大
+        // 会在慢速上游上攒满整块才返回，首字节延迟变差。
+        const want = out[0..@min(out.len, 16 * 1024)];
+        const n = r.readSliceShort(want) catch |e| switch (e) {
+            error.ReadFailed => {
+                self.failed = true;
+                self.finished = true;
+                return error.ReadFailed;
+            },
+        };
+        if (n == 0) self.finished = true;
+        return n;
+    }
+
+    pub fn close(self: *Stream) void {
+        if (self.closed) return;
+        self.closed = true;
+        const io = rt.io();
+        self.client.lock.lockUncancelable(io);
+        defer self.client.lock.unlock(io);
+        if (self.finished and !self.failed) {
+            self.request.deinit();
+        } else {
+            // 未读完（客户端断开 / 上游出错）：不要排空剩余正文，直接标记
+            // 连接 closing 并让 reader 呈 ready，`deinit` 走 release→destroy。
+            forceCloseRequest(&self.request);
+        }
+    }
+};
+
+/// 把一个 std.http.Client.Request 立即作废：直接关底层连接，不 drain 未读正文。
+fn forceCloseRequest(r: *std.http.Client.Request) void {
+    if (r.connection) |conn| {
+        conn.closing = true;
+        r.reader.state = .ready;
+    }
+    r.deinit();
+}
+
+fn openStreamOnce(
+    self: *Client,
+    arena: std.mem.Allocator,
+    method: []const u8,
+    raw_url: []const u8,
+    req: Request,
+) !*Stream {
+    const parsed = try urlmod.Url.parse(raw_url);
+    const hdrs = try self.buildHeaders(arena, parsed, .{
+        .method = method,
+        .url = raw_url,
+        .headers = req.headers,
+        .use_cookies = req.use_cookies,
+    }, "", null);
+
+    const m = try parseMethod(method);
+    const s = try arena.create(Stream);
+    s.* = .{
+        .client = self,
+        .request = undefined,
+        .status = 0,
+        .headers = &.{},
+    };
+
+    const io = rt.io();
+    self.lock.lockUncancelable(io);
+    var lock_held = true;
+    defer if (lock_held) self.lock.unlock(io);
+
+    s.request = self.inner.request(m, try toStdUri(raw_url), .{
+        .extra_headers = try stdHeaders(arena, hdrs),
+        .keep_alive = true,
+        .redirect_behavior = .unhandled,
+        .headers = .{ .user_agent = .omit, .accept_encoding = .omit },
+    }) catch |e| {
+        log.warn("client: stream request {s} {s} failed: {s}", .{ method, raw_url, @errorName(e) });
+        return e;
+    };
+    errdefer forceCloseRequest(&s.request);
+
+    if (s.request.connection) |c| applySocketTimeout(c, self.opts.timeout_s);
+
+    if (methodRequestHasBody(m)) {
+        s.request.transfer_encoding = .{ .content_length = 0 };
+        var send_buf: [16 * 1024]u8 = undefined;
+        var bw = try s.request.sendBody(&send_buf);
+        try bw.end();
+        try s.request.connection.?.flush();
+    } else {
+        try s.request.sendBodiless();
+    }
+
+    var redirect_buf: [8 * 1024]u8 = undefined;
+    var resp = s.request.receiveHead(&redirect_buf) catch |e| {
+        log.warn("client: {s} {s} receiveHead failed: {s}", .{ method, raw_url, @errorName(e) });
+        return e;
+    };
+    s.status = @backingInt(resp.head.status);
+
+    var out_headers = List(Header).init(arena);
+    var it = resp.head.iterateHeaders();
+    while (it.next()) |h| {
+        try out_headers.append(.{
+            .name = try arena.dupe(u8, h.name),
+            .value = try arena.dupe(u8, h.value),
+        });
+    }
+    s.headers = try out_headers.toOwned();
+    if (req.use_cookies) self.captureCookies(parsed, s.headers);
+
+    if (m.responseHasBody()) {
+        s.reader = resp.reader(&s.transfer_buf);
+    } else {
+        // HEAD/TRACE：无正文，绝不调用 resp.reader()（返回的是只读全局 ending）。
+        s.finished = true;
+    }
+
+    lock_held = false;
+    self.lock.unlock(io);
+    return s;
+}
 
 /// 给连接的 socket 设置收发超时（秒）。`0` = 不设置。
 ///
@@ -893,6 +1109,13 @@ fn writeSource(arena: std.mem.Allocator, w: *std.Io.Writer, src: model.Source, t
 /// the clean end-of-body signal — there is no separate error case to catch.
 /// 读完整个响应体。`limit > 0` 时超过即报 `error.ResponseTooLarge`。
 fn readBody(resp: *std.http.Client.Response, out: *Buf, limit: usize) !void {
+    // HEAD/TRACE 的响应按 RFC 没有正文。std.http.Client.Response.reader()
+    // 对这两种方法返回全局只读的 `std.Io.Reader.ending`（`@constCast(&ending_instance)`），
+    // 而 `readSliceShort` 里有 `r.seek += copy_len` —— 哪怕 0 字节也会写回只读的
+    // `.rodata`，直接 SIGSEGV（真机 2026-12-17：WebDAV HEAD 代理到远端存储时
+    // 写 `0x1021078` = ending_instance.seek，si_code=2）。这里必须提前返回，
+    // 不能碰 `resp.reader()`。
+    if (!resp.request.method.responseHasBody()) return;
     var transfer_buf: [16 * 1024]u8 = undefined;
     const r = resp.reader(&transfer_buf);
     var chunk: [16 * 1024]u8 = undefined;
@@ -902,9 +1125,11 @@ fn readBody(resp: *std.http.Client.Response, out: *Buf, limit: usize) !void {
             error.ReadFailed => return error.ReadFailed,
         };
         if (n == 0) break;
+        // 先判上限再分配/追加：以前的顺序是先 append 再检查 `out.len > limit`，
+        // 256 MiB 上限在 512 MB 的光猫上会先把 Buf 翻倍到 256 MiB（旧块在
+        // arena 里不释放 ⇒ 峰值 ~384 MiB）直接 OOM，根本走不到错误返回。
+        if (limit > 0 and out.len + n > limit) return error.ResponseTooLarge;
         try out.append(chunk[0..n]);
-        // 上游没给 Content-Length 时，边读边算，防止无界缓冲。
-        if (limit > 0 and out.len > limit) return error.ResponseTooLarge;
     }
 }
 
@@ -1199,4 +1424,30 @@ test "headers for a pre-signed upload URL carry no Content-Type" {
         }
     }
     try testing.expect(found);
+}
+
+test "readBody skips HEAD responses instead of touching std's read-only ending reader" {
+    // 回归（2026-12-17 崩溃）：HEAD 走 std.http.Client 时 Response.reader()
+    // 返回 `*const ending_instance` 的 constCast；旧 readBody 会对它调
+    // readSliceShort → `r.seek += 0` 写 .rodata → SEGV。
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var req: std.http.Client.Request = undefined;
+    req.method = .HEAD;
+    const head = try std.http.Client.Response.Head.parse(
+        "HTTP/1.1 200 OK\r\nContent-Length: 123456\r\n\r\n",
+    );
+    var resp = std.http.Client.Response{ .request = &req, .head = head };
+
+    var out = Buf.init(a);
+    try readBody(&resp, &out, 0);
+    try testing.expectEqual(@as(usize, 0), out.len);
+
+    // TRACE 同理（responseHasBody() == false）。
+    req.method = .TRACE;
+    resp = .{ .request = &req, .head = head };
+    try readBody(&resp, &out, 0);
+    try testing.expectEqual(@as(usize, 0), out.len);
 }
