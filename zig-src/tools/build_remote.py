@@ -76,6 +76,11 @@ def main():
     arch = arch_tag(target)
     print(f"target: {target}  (arch={arch})", flush=True)
 
+    # 链接形态：aarch64 默认动态 musl（PonWrt 要求，-Ddynamic=true），
+    # --static 可退回旧的静态 musl 产物。
+    dynamic = arch == "aarch64" and "--static" not in sys.argv
+    print(f"dynamic libc: {dynamic}", flush=True)
+
     # 位置参数可覆盖产物路径；否则按架构自动命名。
     out = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") \
         else os.path.join(ROOT, "dist", f"openlist-{arch}")
@@ -167,9 +172,10 @@ def main():
     # B03: 同样按 rc 判定；失败不得继续下载旧产物。
     # 走 `zig build`（而不是裸 build-exe）才能带上 `-Ddrivers=` 白名单，
     # 产物因此落在 `zig-out/bin/openlist` 而不是工作目录根下。
+    dyn_args = " -Ddynamic=true" if dynamic else ""
     o, e, rc = sh(c, f"cd {WORK} && ZIG_GLOBAL_CACHE_DIR={GCACHE} ZIG_LOCAL_CACHE_DIR={LCACHE} "
                      f"ZIG_LIB_DIR={ZIGLIB} {ZIG} build "
-                     f"-Dtarget={target} -Doptimize=small{drv_args}",
+                     f"-Dtarget={target} -Doptimize=small{dyn_args}{drv_args}",
                   timeout=900)
     log = (o + e)
     if rc != 0:
@@ -187,7 +193,9 @@ def main():
     ART = f"{WORK}/zig-out/bin/openlist"
     o, e, rc = sh(c, f"ls -l {ART} && sha256sum {ART} && "
                      f"file {ART} 2>/dev/null; readelf -h {ART} 2>/dev/null | "
-                     f"grep -E 'Machine|Type' || true")
+                     f"grep -E 'Machine|Type' || true; "
+                     f"readelf -lW {ART} 2>/dev/null | grep -i 'Requesting program interpreter' || true; "
+                     f"readelf -dW {ART} 2>/dev/null | grep NEEDED || true")
     print(o.strip(), flush=True)
     # readelf 打的是 "AArch64" / "Advanced Micro Devices X86-64"，大小写敏感
     # 的比较会把正确产物判成非法。按目标架构选提示词，命中任一个即可。
@@ -199,6 +207,14 @@ def main():
         sftp.close()
         c.close()
         return 1
+    if dynamic:
+        need_interp = "/lib/ld-musl-aarch64.so.1"
+        if need_interp not in o or "NEEDED" not in o or "libc.so" not in o:
+            print(f"!! dynamic build missing {need_interp} / NEEDED libc.so; aborting",
+                  flush=True)
+            sftp.close()
+            c.close()
+            return 1
 
     os.makedirs(os.path.dirname(out), exist_ok=True)
     sftp.get(ART, out)

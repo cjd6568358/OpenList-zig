@@ -113,6 +113,12 @@ pub fn build(b: *std.Build) void {
     // 会直接编译失败）。
     const opts_mod = opts.createModule();
 
+    // 动态链接开关（2026-12-28）：PonWrt（ImmortalWrt musl 1.2.6）要求自编程序
+    // 统一动态链接系统 musl，不得自带静态 libc。`-Ddynamic=true` 产出
+    // INTERP=/lib/ld-musl-aarch64.so.1、NEEDED=libc.so；默认仍为静态（老光猫基线）。
+    //   zig build -Dtarget=aarch64-linux-musl -Doptimize=small -Ddynamic=true
+    const dynamic = b.option(bool, "dynamic", "Link libc dynamically (musl dynamic loader)") orelse false;
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -123,7 +129,8 @@ pub fn build(b: *std.Build) void {
         // libc is required for exactly one thing: `statvfs`, used by the
         // `local` driver to report free space (std has no statvfs/statfs
         // wrapper). For the `aarch64-linux-musl` target this links musl
-        // statically — the same shape as the Go binary it replaces.
+        // statically — the same shape as the Go binary it replaces — unless
+        // `-Ddynamic=true`, which links against the system libc.so instead.
         //
         // 0.17 moved this from `Step.Compile.linkLibC()` to a module field.
         .link_libc = true,
@@ -132,6 +139,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{
         .name = "openlist",
         .root_module = exe_mod,
+        .linkage = if (dynamic) .dynamic else null,
     });
     b.installArtifact(exe);
 
