@@ -47,3 +47,6 @@ output/
 /.workbuddy-ai/memory/*-aarch64
 # 本地凭据保管（2026-10-22：WoPan 轮换令牌等，绝不入库）
 /zig-src/tools/creds.local.json
+
+# 本地临时产物（会话中间件/构建草稿，不入库）
+/.temp/
